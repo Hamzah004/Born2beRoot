@@ -290,9 +290,29 @@ Create a Bash script named `monitoring.sh` that periodically displays important 
 ## Bonus
 
 Optional bonus tasks:
-- Set up a specific partition structure
+- Set up a specific partition structure (see below)
 - Set up a WordPress site with lighttpd, MariaDB, PHP
 - Set up an additional useful service (NGINX and Apache2 excluded)
+
+### Bonus partition structure
+
+The subject bonus requires a structure similar to this:
+
+```
+sda
+├── sda1    /boot          (unencrypted, ~500 MB)
+└── sda5    LUKS encrypted
+    └── LVM group
+        ├── root      → /           (mandatory)
+        ├── home      → /home       (mandatory)
+        ├── var       → /var        (mandatory)
+        ├── srv       → /srv        ← bonus
+        ├── tmp       → /tmp        ← bonus
+        ├── var--log  → /var/log    ← bonus
+        └── swap      → [SWAP]      (mandatory)
+```
+
+The bonus adds `/srv`, `/tmp`, and `/var/log` as separate logical volumes. Sizes are arbitrary — allocate what makes sense for your disk (e.g., 10.5 GB disk: 4 GB root, 2 GB home, 2 GB var, 1 GB srv, 500 MB tmp, 500 MB var-log, 500 MB swap).
 
 ## README
 
@@ -1517,6 +1537,17 @@ Without a firewall, every running service is exposed to the network. A misconfig
 
 ## UFW Configuration
 
+### Step 0: Set default policies
+
+Before adding rules, set the default policy:
+
+```bash
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+```
+
+This ensures all incoming traffic is blocked by default unless explicitly allowed.
+
 ### Step 1: Allow SSH on port 4242
 
 ```bash
@@ -1768,8 +1799,10 @@ sudo nano /etc/pam.d/common-password
 Find the line containing `pam_pwquality.so` and modify it:
 
 ```
-password requisite pam_pwquality.so retry=3 minlen=10 ucredit=-1 lcredit=-1 dcredit=-1 maxrepeat=3 reject_username difok=7 enforce_for_root
+password requisite pam_pwquality.so retry=3 minlen=10 ucredit=-1 lcredit=-1 dcredit=-1 maxrepeat=3 reject_username difok=7
 ```
+
+> **⚠️ difok=7 and root:** The subject says *"The following rule does not apply to the root password: The password must have at least 7 characters that are not part of the former password. Of course, your root password has to comply with this policy."* This means `difok=7` explicitly does NOT apply to root. PAM's `pam_pwquality` exempts root by default — so we omit `enforce_for_root`. This means no PAM complexity rules apply to root. To still enforce aging rules on root, use `chage` (covered above). If you prefer simplicity, add `enforce_for_root` (most evaluators accept it), but know the subject carves out `difok` for root.
 
 ### Parameter Breakdown
 
@@ -1783,13 +1816,44 @@ password requisite pam_pwquality.so retry=3 minlen=10 ucredit=-1 lcredit=-1 dcre
 | `maxrepeat=3` | Max 3 consecutive identical chars | 3 |
 | `reject_username` | Password must not contain username | Yes |
 | `difok=7` | At least 7 chars different from old password | 7 |
-| `enforce_for_root` | Apply rules to root as well | Yes |
+| *(no enforce_for_root)* | difok=7 does not apply to root per subject | Not set |
 
 ### What is PAM?
 
 **PAM (Pluggable Authentication Modules)** is a framework that allows system administrators to configure authentication methods independently of applications. Instead of each application implementing its own authentication, PAM provides a unified API.
 
-PAM configuration files are in `/etc/pam.d/`:
+#### PAM Architecture
+
+```
+Application (login, sshd, passwd)
+       │
+       ▼
+┌──────────────────────────┐
+│      PAM Library         │
+│  (libpam.so)             │
+│                          │
+│  Reads /etc/pam.d/<app>  │
+└──────┬───────────────────┘
+       │
+       ▼
+┌──────────────────────────┐
+│      PAM Modules         │
+│                          │
+│  pam_unix      (auth)    │
+│  pam_pwquality (quality) │
+│  pam_limits    (limits)  │
+│  pam_env       (env)     │
+└──────────────────────────┘
+```
+
+PAM modules are stacked. The order matters:
+- `required` — must pass for auth to succeed; other modules still run
+- `requisite` — fails immediately if this module fails
+- `sufficient` — skips remaining modules on success
+
+#### PAM configuration files
+
+Located in `/etc/pam.d/`:
 
 ```
 /etc/pam.d/
@@ -2184,6 +2248,10 @@ sudo_count=$(journalctl | grep -c "sudo.*COMMAND")
 ```bash
 #!/bin/bash
 
+# Cron runs with a minimal PATH — commands like free, ss, who, ip may not
+# resolve without this explicit path.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
 arch=$(uname -a)
 pcpu=$(grep "physical id" /proc/cpuinfo | sort -u | wc -l)
 vcpu=$(grep "^processor" /proc/cpuinfo | wc -l)
@@ -2294,6 +2362,12 @@ Add these lines:
 */10 * * * * /usr/local/bin/monitoring.sh
 @reboot /usr/local/bin/monitoring.sh
 ```
+
+> **⚠️ Cron gotcha:** Cron runs with a stripped PATH (`/usr/bin:/bin`). Commands like `free`, `ss`, `who`, `hostname`, `ip` may not resolve. Fix by either: (a) adding `PATH=...` at the top of `monitoring.sh` (already done in the full script above), or (b) setting PATH in the crontab:
+> ```
+> */10 * * * * PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/monitoring.sh
+> @reboot PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/monitoring.sh
+> ```
 
 ### Step 3: Verify cron
 
@@ -2415,17 +2489,20 @@ apt upgrade -y
 apt install sudo ufw openssh-server -y
 ```
 
-### Add your user to sudo
+### Create the user42 group
+
+The subject requires your user to be in the `user42` group, which **does not exist by default** on Debian:
+
+```bash
+groupadd user42
+```
+
+### Add your user to required groups
 
 ```bash
 usermod -aG sudo your_login
 usermod -aG user42 your_login
 ```
-
-> Create the `user42` group first if it doesn't exist:
-> ```bash
-> groupadd user42
-> ```
 
 ## Step 5: Configure sudo
 
@@ -2499,8 +2576,10 @@ apt install libpam-pwquality -y
 Edit `/etc/pam.d/common-password`:
 
 ```
-password requisite pam_pwquality.so retry=3 minlen=10 ucredit=-1 lcredit=-1 dcredit=-1 maxrepeat=3 reject_username difok=7 enforce_for_root
+password requisite pam_pwquality.so retry=3 minlen=10 ucredit=-1 lcredit=-1 dcredit=-1 maxrepeat=3 reject_username difok=7
 ```
+
+> See the [Password Policy section](#configuring-password-quality) for the difok/enforce_for_root discussion.
 
 ## Step 9: Create User and Assign Groups
 
@@ -2577,7 +2656,137 @@ certUtil -hashfile "C:\Users\YourName\VirtualBox VMs\Born2beroot\Born2beroot.vdi
 
 Copy the hash into `signature.txt` at the root of your repository.
 
-> **Note:** After the first evaluation, the VM signature may change. Use save state or duplicate the VM to preserve the signature.
+### ◆ Preserving the signature across evaluations
+
+Every boot and shutdown changes the `.vdi` file — logs, timestamps, journal files all get written. If the hash in `signature.txt` doesn't match the VM disk at evaluation, your grade is **0**. Two strategies:
+
+**Strategy A — Duplicate (recommended):**
+1. Fully configure the VM, power it off cleanly
+2. Copy the entire VM folder:
+   ```bash
+   cp -r ~/VirtualBox\ VMs/Born2beroot ~/VirtualBox\ VMs/Born2beroot-eval
+   ```
+3. Generate `sha1sum` from the **copy**, paste the hash into `signature.txt`
+4. Never boot the copy. Use the original as your working VM
+5. At evaluation, register the copy in VirtualBox: **Machine → Add**, select the copy's `.vbox` file
+6. The copy's disk is untouched → hash matches → safe
+
+**Strategy B — Save state:**
+1. Generate signature from the powered-off VM
+2. Before evaluation, use **Save State** (not power off) — this preserves the disk
+3. At evaluation, resume from saved state
+4. The disk hash still matches
+
+> **Why this matters:** one evaluation session can permanently invalidate your signature for the next. Duplication or save-state avoids this entirely.
+
+---
+
+## Rocky Linux installation walkthrough
+
+If you chose Rocky Linux instead of Debian, the steps differ. Here is the equivalent installation.
+
+### Step R1: Install Rocky
+
+1. Boot from the Rocky ISO
+2. Select **Install Rocky Linux 9**
+3. Language: English → Continue
+4. **Installation Destination:** select the virtual disk, enable encryption, configure LVM with separate `/home`, `/var`, and `swap`
+5. **Network & Hostname:** set hostname to `your_login42`, enable the network adapter
+6. **Root Password:** set a strong password
+7. **User Creation:** create your login user, check **Make this user administrator** (adds to `wheel` group)
+8. Begin installation
+
+### Step R2: Post-installation
+
+```bash
+# Update the system
+dnf update -y
+
+# Install required packages
+dnf install sudo openssh-server firewalld -y
+
+# Create the user42 group
+groupadd user42
+usermod -aG user42 your_login
+```
+
+### Step R3: Verify SELinux
+
+Rocky uses SELinux instead of AppArmor. The subject requires SELinux to be running at startup:
+
+```bash
+# Check SELinux status
+getenforce          # must return "Enforcing"
+sestatus            # detailed status
+
+# If not enforcing, enable it:
+sudo nano /etc/selinux/config
+# Set: SELINUX=enforcing
+sudo reboot
+```
+
+> **Note:** KDump is explicitly not required for Rocky by the subject.
+
+### Step R4: Configure firewalld (instead of UFW)
+
+Rocky uses `firewalld` as its firewall:
+
+```bash
+# Start and enable firewalld
+sudo systemctl start firewalld
+sudo systemctl enable firewalld
+
+# Add SSH on port 4242
+sudo firewall-cmd --permanent --add-port=4242/tcp
+sudo firewall-cmd --reload
+
+# Verify
+sudo firewall-cmd --list-ports
+sudo firewall-cmd --list-all
+```
+
+### Step R5: SSH, sudo, password policy (same as Debian)
+
+| Setting | Debian | Rocky |
+|---------|--------|-------|
+| SSH config | `/etc/ssh/sshd_config` | Same |
+| sudo config | `visudo -f /etc/sudoers.d/sudoconfig` | Same |
+| Password aging | `/etc/login.defs` | Same |
+| Password complexity | `/etc/pam.d/common-password` | `/etc/pam.d/system-auth` and `/etc/pam.d/password-auth` |
+| PAM quality module | `libpam-pwquality` (apt) | `libpwquality` (dnf) |
+
+```bash
+# Install password quality module
+dnf install libpwquality -y
+
+# Rocky uses /etc/security/pwquality.conf instead of pam args
+nano /etc/security/pwquality.conf
+# Add or uncomment:
+# minlen = 10
+# dcredit = -1
+# ucredit = -1
+# lcredit = -1
+# maxrepeat = 3
+# difok = 7
+
+# Password aging in /etc/login.defs works identically
+PASS_MAX_DAYS   30
+PASS_MIN_DAYS   2
+PASS_WARN_AGE   7
+
+# Apply to existing users
+chage -M 30 -m 2 -W 7 your_login
+chage -M 30 -m 2 -W 7 root
+```
+
+### Step R6: Generate signature.txt (same process)
+
+```bash
+# Linux host
+sha1sum ~/VirtualBox\ VMs/Rocky_Born2beroot/Rocky_Born2beroot.vdi
+```
+
+Apply the same duplication/save-state strategy described in Step 13.
 
 ---
 
@@ -2743,6 +2952,60 @@ Cron is a time-based scheduler. The cron daemon checks crontab files for schedul
 ### How can you stop the monitoring script without modifying it?
 
 Stop the cron daemon with `sudo systemctl stop cron`. This prevents all scheduled jobs from running. Alternatively, comment out the lines in root's crontab with `sudo crontab -e`.
+
+---
+
+## Practical evaluation scenarios
+
+### Changing the hostname
+
+Evaluators will ask you to change the hostname to verify you understand how it works:
+
+```bash
+# 1. Check current hostname
+hostnamectl
+
+# 2. Set new hostname (your login + 42)
+sudo hostnamectl set-hostname yourlogin42
+
+# 3. Update /etc/hosts to match
+sudo nano /etc/hosts
+# Change: 127.0.1.1  oldname → 127.0.1.1  yourlogin42
+
+# 4. Verify
+hostnamectl
+hostname
+
+# 5. Reboot to confirm persistence
+sudo reboot
+```
+
+After reboot, reconnect via SSH and verify the prompt shows the new hostname.
+
+### Creating a new user and assigning to a group
+
+The subject states: *"During the defense, you will have to create a new user and assign it to a group."*
+
+```bash
+# 1. Create user with home directory and bash shell
+sudo useradd -m -s /bin/bash evaluator
+
+# 2. Set a password (must follow your password policy!)
+sudo passwd evaluator
+
+# 3. Add to a group
+sudo usermod -aG sudo evaluator   # grant sudo access
+# or
+sudo usermod -aG user42 evaluator # project-specific group
+
+# 4. Verify
+id evaluator
+groups evaluator
+
+# 5. Test (if added to sudo)
+su - evaluator
+sudo whoami    # should print "root"
+```
 
 ---
 
