@@ -12,7 +12,7 @@ This README is my write-up of the project: the concepts behind it, the configura
 |------|-------------|
 | Operating system | Debian (stable), no graphical interface |
 | Hypervisor | VirtualBox |
-| Storage | LVM inside a LUKS-encrypted partition |
+| Storage | LVM inside a LUKS-encrypted partition, partitioned manually |
 | Remote access | OpenSSH on port 4242 |
 | Firewall | UFW |
 | Mandatory access control | AppArmor |
@@ -106,7 +106,7 @@ Also, never push the virtual machine itself to the repository. It is forbidden: 
  └── VirtualBox (hypervisor)
      └── Virtual disk (.vdi file)  ──── its SHA-1 goes in signature.txt
          └── Debian (guest)
-             ├── Storage:   LUKS encryption → LVM → /, /home, swap
+             ├── Storage:   LUKS encryption → LVM → /, /home, /var, /srv, /tmp, /var/log, swap
              ├── Network:   UFW → only port 4242 → SSH → no root login
              ├── Identity:  users, groups, PAM password rules, sudo
              ├── Programs:  confined by AppArmor profiles
@@ -427,18 +427,22 @@ LVM snapshots belong to the guest's storage. They are not the VirtualBox snapsho
 
 ### What it looks like in this project
 
-This is the mandatory example from the subject, as shown by `lsblk`:
+I partitioned the disk manually, to get separate volumes for the directories that tend to grow or that deserve isolation. This is the layout, as shown by `lsblk` (the sizes are the subject's example):
 
 ```
-NAME                  MAJ:MIN RM  SIZE RO TYPE  MOUNTPOINT
-sda                     8:0    0    8G  0 disk
-├─sda1                  8:1    0  487M  0 part  /boot
-├─sda2                  8:2    0    1K  0 part
-└─sda5                  8:5    0  7.5G  0 part
-  └─sda5_crypt        254:0    0  7.5G  0 crypt
-    ├─wil--vg-root    254:1    0  2.8G  0 lvm   /
-    ├─wil--vg-swap_1  254:2    0  976M  0 lvm   [SWAP]
-    └─wil--vg-home    254:3    0  3.8G  0 lvm   /home
+NAME                      MAJ:MIN RM  SIZE RO TYPE  MOUNTPOINT
+sda                         8:0    0 30.8G  0 disk
+├─sda1                      8:1    0  500M  0 part  /boot
+├─sda2                      8:2    0    1K  0 part
+└─sda5                      8:5    0 30.3G  0 part
+  └─sda5_crypt            254:0    0 30.3G  0 crypt
+    ├─LVMGroup-root       254:1    0   10G  0 lvm   /
+    ├─LVMGroup-swap       254:2    0  2.3G  0 lvm   [SWAP]
+    ├─LVMGroup-home       254:3    0    5G  0 lvm   /home
+    ├─LVMGroup-var        254:4    0    3G  0 lvm   /var
+    ├─LVMGroup-srv        254:5    0    3G  0 lvm   /srv
+    ├─LVMGroup-tmp        254:6    0    3G  0 lvm   /tmp
+    └─LVMGroup-var--log   254:7    0    4G  0 lvm   /var/log
 ```
 
 How to read it:
@@ -447,9 +451,19 @@ How to read it:
 - `sda2` is the extended partition, and `sda5` is the logical partition inside it.
 - `sda5_crypt` is `sda5` once LUKS has unlocked it.
 - The `lvm` lines are logical volumes inside the encrypted space. That's how the "at least 2 encrypted partitions using LVM" rule is met.
-- `wil--vg-root` means volume `root` in group `wil-vg`. The device mapper doubles any dash that belongs to a name, so it isn't confused with the separator.
+- `LVMGroup-var--log` means volume `var-log` in group `LVMGroup`. The device mapper doubles any dash that belongs to a name, so it isn't confused with the separator.
 
-The sizes in the subject are only examples. You are expected to choose sizes that make sense for your disk.
+Why these directories get their own volume:
+
+| Volume | Reason |
+|--------|--------|
+| `/home` | Users can't fill up the system, and their files stay separate from it |
+| `/var` | Caches and databases grow over time |
+| `/var/log` | Runaway logs can't fill the rest of `/var` |
+| `/tmp` | Any program can write there, so it's kept contained |
+| `/srv` | Data served by the machine is separate from the system |
+
+The sizes are only an example. You are expected to choose sizes that make sense for your disk.
 
 ### LVM commands
 
@@ -576,7 +590,7 @@ In VirtualBox, click **New**:
 | Name | `Born2beroot` (this also names the folder and disk file) |
 | Type / version | Linux / Debian (64-bit) |
 | Memory | 1024 MB is enough without a graphical interface |
-| Disk | VDI, dynamically allocated, 10 GB or more. The subject's example uses 8 GB, but Debian 13's guided layout with a separate `/home` asks for at least 9 GB |
+| Disk | VDI, dynamically allocated, about 30 GB for the layout below. The file only takes the space that is really used |
 
 If VirtualBox offers an **unattended installation**, skip it. You need to make the choices yourself.
 
@@ -608,19 +622,73 @@ Boot the VM with the ISO and choose **Install**, not "Graphical install". (That 
 
 Choose passwords that already follow the [password policy](#step-9-password-policy), even though you'll have to change them later.
 
-### Partitioning
+### Manual partitioning
 
-1. Choose **Guided - use entire disk and set up encrypted LVM**.
-2. Select the virtual disk.
-3. Choose **Separate /home partition**. This gives you `/`, `/home` and swap, like the subject's example.
-4. Confirm writing the changes to set up LVM.
-5. The installer overwrites the partition with random data. This hides how much of the disk is really used. It can take a while, and you can cancel it on a test VM.
-6. Enter the **encryption passphrase**. You'll type it at every boot, and there is no way to recover it.
-7. Accept the volume group size, review the summary, and write the changes.
+Choose **Manual** when the installer reaches the disk. The work goes from the outside in: partitions, then encryption, then LVM, then filesystems.
 
-The installer puts `/boot` outside the encryption and everything else, including swap, inside it.
+**1. Create the partition table**
 
-To choose your own sizes, use **Manual** instead: create `/boot`, then an encrypted volume on the remaining space, then a volume group inside it, then the logical volumes.
+Select the virtual disk (`sda`) and confirm that you want a new, empty partition table.
+
+**2. Create `/boot`**
+
+Select the free space, then **Create a new partition**:
+
+| Setting | Value |
+|---------|-------|
+| Size | `500 MB` |
+| Type | Primary |
+| Location | Beginning |
+| Mount point | `/boot` |
+
+Finish with **Done setting up the partition**.
+
+**3. Create the partition that will be encrypted**
+
+Select the remaining free space, then **Create a new partition**:
+
+| Setting | Value |
+|---------|-------|
+| Size | `max` |
+| Type | Logical |
+| Mount point | Do not mount it |
+
+This is what becomes `sda5`.
+
+**4. Encrypt it**
+
+1. Choose **Configure encrypted volumes** and accept writing the changes.
+2. Choose **Create encrypted volumes** and select `/dev/sda5`. Leave `/dev/sda1` (`/boot`) out.
+3. Keep the default settings, choose **Done setting up the partition**, then **Finish**.
+4. The installer overwrites the partition with random data. This hides how much of the disk is really used. It can take a while, and you can cancel it on a test VM.
+5. Enter the **encryption passphrase**. You'll type it at every boot, and there is no way to recover it.
+
+**5. Create the volume group and logical volumes**
+
+1. Choose **Configure the Logical Volume Manager** and accept writing the changes.
+2. Choose **Create volume group**, name it `LVMGroup`, and select `/dev/mapper/sda5_crypt`.
+3. Choose **Create logical volume** once for each volume: `root`, `swap`, `home`, `var`, `srv`, `tmp` and `var-log`. Each time, select `LVMGroup`, then type the name and the size.
+4. Choose **Finish**.
+
+**6. Give each volume a filesystem and a mount point**
+
+Back in the main list, select the line under each logical volume and set:
+
+| Volume | Use as | Mount point |
+|--------|--------|-------------|
+| `root` | Ext4 | `/` |
+| `swap` | swap area | none |
+| `home` | Ext4 | `/home` |
+| `var` | Ext4 | `/var` |
+| `srv` | Ext4 | `/srv` |
+| `tmp` | Ext4 | `/tmp` |
+| `var-log` | Ext4 | `/var/log`, using **Enter manually** because it isn't in the list |
+
+**7. Write everything**
+
+Choose **Finish partitioning and write changes to disk**, check the summary, and confirm.
+
+> The installer can also do a simpler version by itself, with **Guided - use entire disk and set up encrypted LVM**. That meets the "2 encrypted partitions" rule, but doing it by hand gives you this layout and shows you how the layers stack.
 
 ### Software selection
 
@@ -1404,7 +1472,7 @@ Reboot the VM before going through this. Some settings work right after you make
 - [ ] Hostname is `your_login42`: `hostnamectl`
 
 **Storage**
-- [ ] `lsblk` shows `crypt`, with at least 2 `lvm` volumes inside
+- [ ] `lsblk` shows `crypt`, with all the `lvm` volumes inside and mounted in the right place
 
 **Users**
 - [ ] Your user is in `sudo` and `user42`: `id your_login`
@@ -1559,6 +1627,9 @@ Numbers 1 to 4 are for primary and extended partitions. Logical partitions alway
 
 **What is the difference between symmetric and asymmetric encryption?**
 Symmetric uses one shared key and is fast. Asymmetric uses a public and a private key and is slower. LUKS uses symmetric encryption, and SSH uses both. [More](#symmetric-and-asymmetric-encryption)
+
+**Why did you partition manually?**
+To give `/home`, `/var`, `/var/log`, `/tmp` and `/srv` their own volumes, so one of them filling up doesn't take down the whole system. [More](#what-it-looks-like-in-this-project)
 
 ### Security
 
